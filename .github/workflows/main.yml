@@ -14,7 +14,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Unzip source code
-        run: unzip -q Project_Setu_source.zip -d extracted_project
+        run: unzip -q Setu_source.zip -d extracted_project
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
