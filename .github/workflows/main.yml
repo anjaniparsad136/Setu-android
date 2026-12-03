@@ -22,10 +22,10 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Install CMake 3.31.6
+      - name: Install CMake 3.31.6 and NDK 27.0.12077973
         run: |
           yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses
-          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "cmake;3.31.6"
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "cmake;3.31.6" "ndk;27.0.12077973"
 
       - name: Locate Gradle root and build Debug APK
         run: |
