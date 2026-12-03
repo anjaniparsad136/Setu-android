@@ -1,0 +1,37 @@
+name: Build APK from Zip
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch: # Allows you to trigger the build manually from the Actions tab
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Unzip source code
+        run: unzip -q Project_Setu_source.zip -d extracted_project
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Locate Gradle root and build Debug APK
+        run: |
+          # Finds gradlew even if the zip had an extra parent folder inside it
+          GRADLE_DIR=$(dirname $(find extracted_project -name "gradlew" | head -n 1))
+          cd "$GRADLE_DIR"
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug
+          path: "**/build/outputs/apk/debug/*.apk"
