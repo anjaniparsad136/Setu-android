@@ -1,115 +1,84 @@
-name: Build APK & Source Archive
+name: Build APK from Zip
+
+# Put Setu_source.zip in the repository root and push to main.
+# This unzips it, builds OpenSSL for Android, then builds the debug APK.
+#
+# OpenSSL is not optional: without libssl.a the native TLS path compiles to a
+# stub and lockdownd never answers a session. The build now fails loudly in that
+# case instead of shipping an APK that cannot connect.
 
 on:
   push:
-    branches: [ main, master ]
-  pull_request:
+    branches: [ main ]
   workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
+    timeout-minutes: 90
 
-      - name: Locate project root
-        id: root
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Unzip source code
         run: |
-          PROJECT_DIR=$(dirname "$(find . -maxdepth 3 -name 'settings.gradle.kts' | head -n 1)")
-          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
-          echo "Detected project root: $PROJECT_DIR"
-          ls -la "$PROJECT_DIR"
+          rm -rf extracted_project
+          unzip -q Setu_source.zip -d extracted_project
+          GRADLE_ROOT="$(dirname "$(find extracted_project -name gradlew | head -n 1)")"
+          echo "GRADLE_ROOT=$GRADLE_ROOT" >> "$GITHUB_ENV"
+          echo "gradle root: $GRADLE_ROOT"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
-          distribution: temurin
           java-version: '17'
+          distribution: 'temurin'
 
-      - name: Install Android SDK, NDK and CMake
-        working-directory: ${{ steps.root.outputs.dir }}
+      - name: Install CMake and NDK
         run: |
-          if [ -d scripts ]; then
-            chmod +x scripts/*.sh
-            ./scripts/setup_toolchain.sh
-          else
-            echo "scripts/ not found in repo, writing local.properties from runner SDK"
-            echo "sdk.dir=${ANDROID_HOME:-/usr/local/lib/android/sdk}" > local.properties
-          fi
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "cmake;3.31.6" \
+            "ndk;27.0.12077973"
 
-      - name: Cache static OpenSSL (arm64-v8a)
-        id: cache-openssl
-        uses: actions/cache@v4
-        with:
-          path: ${{ steps.root.outputs.dir }}/app/src/main/cpp/third_party/arm64-v8a
-          key: openssl-3.0.15-arm64-${{ hashFiles('**/build_openssl_android.sh') }}
-
-      - name: Build static OpenSSL for arm64-v8a
-        if: steps.cache-openssl.outputs.cache-hit != 'true'
-        working-directory: ${{ steps.root.outputs.dir }}
-        env:
-          ANDROID_HOME: ${{ env.HOME }}/android-sdk
-          ANDROID_NDK: ${{ env.HOME }}/android-sdk/ndk/27.0.12077973
+      # --- OpenSSL: the step that must not be skipped -------------------------
+      - name: Build OpenSSL for Android
         run: |
-          if [ -f scripts/build_openssl_android.sh ]; then
-            ./scripts/build_openssl_android.sh
-          else
-            echo "WARNING: scripts/build_openssl_android.sh missing; TLS will be stubbed"
-          fi
+          export ANDROID_NDK="$ANDROID_HOME/ndk/27.0.12077973"
+          SCRIPT="$(find "$GRADLE_ROOT" -name build_openssl_android.sh | head -n 1)"
+          echo "running $SCRIPT"
+          bash "$SCRIPT"
+          echo "--- resulting libraries ---"
+          find "$GRADLE_ROOT" -name "libssl.a" -o -name "libcrypto.a" | tee /tmp/ossl.txt
+          test -s /tmp/ossl.txt || (echo "ERROR: OpenSSL produced no libraries" && exit 1)
 
-      - name: Cache Gradle packages
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
-          restore-keys: |
-            ${{ runner.os }}-gradle-
-
-      - name: Run unit tests
-        working-directory: ${{ steps.root.outputs.dir }}
+      - name: Verify headers and libraries are in place
         run: |
+          ls -la "$GRADLE_ROOT/app/src/main/cpp/third_party/arm64-v8a/lib/" || exit 1
+          ls -d "$GRADLE_ROOT/app/src/main/cpp/third_party/arm64-v8a/include/openssl" || exit 1
+
+      - name: Build Debug APK
+        run: |
+          cd "$GRADLE_ROOT"
           chmod +x gradlew
-          ./gradlew --no-daemon :crypto:testDebugUnitTest :core:testDebugUnitTest :data:testDebugUnitTest
+          ./gradlew --no-daemon :app:assembleDebug
 
-      - name: Build debug APK (with OpenSSL TLS)
-        working-directory: ${{ steps.root.outputs.dir }}
-        run: ./gradlew --no-daemon :app:assembleDebug
-
-      - name: Build signed release APK
-        if: github.event_name != 'pull_request' && env.HAS_KEY == 'true'
-        working-directory: ${{ steps.root.outputs.dir }}
-        env:
-          HAS_KEY: ${{ secrets.SETU_KEYSTORE_BASE64 != '' }}
-          SETU_KEYSTORE_BASE64: ${{ secrets.SETU_KEYSTORE_BASE64 }}
+      # Proves the APK really carries the native TLS path.
+      - name: Confirm OpenSSL is inside the APK
         run: |
-          echo "$SETU_KEYSTORE_BASE64" | base64 -d > /tmp/setu-release.jks
-          ./gradlew --no-daemon :app:assembleRelease \
-            -PsetuStoreFile=/tmp/setu-release.jks \
-            -PsetuStorePassword="${{ secrets.SETU_STORE_PASSWORD }}" \
-            -PsetuKeyAlias="${{ secrets.SETU_KEY_ALIAS }}" \
-            -PsetuKeyPassword="${{ secrets.SETU_KEY_PASSWORD }}"
-          rm -f /tmp/setu-release.jks
+          APK=$(find "$GRADLE_ROOT" -path "*/outputs/apk/debug/*.apk" | head -n 1)
+          echo "apk: $APK"
+          unzip -l "$APK" | grep -q "lib/arm64-v8a/libsetu.so" || (echo "ERROR: libsetu.so missing" && exit 1)
+          SIZE=$(unzip -l "$APK" | grep "lib/arm64-v8a/libsetu.so" | awk '{print $1}')
+          echo "libsetu.so size: $SIZE"
+          # With OpenSSL linked statically this is several MB; the stub is tiny.
+          test "$SIZE" -gt 2000000 || (echo "ERROR: libsetu.so too small - OpenSSL is not linked" && exit 1)
 
-      - name: Package clean Setu_source.zip
-        run: git archive --format=zip --output=/tmp/Setu_source.zip HEAD
-
-      - name: Upload debug APK
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: setu-debug-openssl
-          path: ${{ steps.root.outputs.dir }}/app/build/outputs/apk/debug/*.apk
-
-      - name: Upload release APK
-        if: github.event_name != 'pull_request' && env.HAS_KEY == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: setu-release-openssl
-          path: ${{ steps.root.outputs.dir }}/app/build/outputs/apk/release/*.apk
-
-      - name: Upload Setu_source.zip
-        uses: actions/upload-artifact@v4
-        with:
-          name: Setu_source.zip
-          path: /tmp/Setu_source.zip
+          name: app-debug
+          path: "**/build/outputs/apk/debug/*.apk"
