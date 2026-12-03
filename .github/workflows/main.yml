@@ -1,4 +1,4 @@
-name: Build APK
+name: Build APK & Source Archive
 
 on:
   push:
@@ -19,7 +19,9 @@ jobs:
           java-version: '17'
 
       - name: Install Android SDK, NDK and CMake
-        run: ./scripts/setup_toolchain.sh
+        run: |
+          chmod +x scripts/*.sh
+          ./scripts/setup_toolchain.sh
 
       - name: Cache static OpenSSL (arm64-v8a)
         id: cache-openssl
@@ -31,11 +33,9 @@ jobs:
       - name: Build static OpenSSL for arm64-v8a
         if: steps.cache-openssl.outputs.cache-hit != 'true'
         env:
-          ANDROID_HOME: ${{ github.workspace }}/android-sdk
-          ANDROID_NDK: ${{ github.workspace }}/android-sdk/ndk/27.0.12077973
-        run: |
-          chmod +x scripts/build_openssl_android.sh
-          ./scripts/build_openssl_android.sh
+          ANDROID_HOME: ${{ env.HOME }}/android-sdk
+          ANDROID_NDK: ${{ env.HOME }}/android-sdk/ndk/27.0.12077973
+        run: ./scripts/build_openssl_android.sh
 
       - name: Cache Gradle packages
         uses: actions/cache@v4
@@ -69,6 +69,9 @@ jobs:
             -PsetuKeyPassword="${{ secrets.SETU_KEY_PASSWORD }}"
           rm -f /tmp/setu-release.jks
 
+      - name: Package clean Setu_source.zip
+        run: git archive --format=zip --output=/tmp/Setu_source.zip HEAD
+
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
@@ -81,3 +84,9 @@ jobs:
         with:
           name: setu-release-openssl
           path: app/build/outputs/apk/release/*.apk
+
+      - name: Upload Setu_source.zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: Setu_source.zip
+          path: /tmp/Setu_source.zip
