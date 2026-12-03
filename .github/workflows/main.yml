@@ -3,9 +3,11 @@ name: Build APK from Zip
 # Put Setu_source.zip in the repository root and push to main.
 # This unzips it, builds OpenSSL for Android, then builds the debug APK.
 #
-# OpenSSL is not optional: without libssl.a the native TLS path compiles to a
-# stub and lockdownd never answers a session. The build now fails loudly in that
-# case instead of shipping an APK that cannot connect.
+# Two things this guards against, both of which cost real builds before:
+#  * OpenSSL missing -> the native TLS path compiles to a stub and lockdownd
+#    never answers a session. The build now fails instead of shipping that.
+#  * Maven Central 429 -> Gradle does not retry by default, so one rate-limit
+#    response fails the whole run. Dependencies are cached and the build retries.
 
 on:
   push:
@@ -34,6 +36,19 @@ jobs:
         with:
           java-version: '17'
           distribution: 'temurin'
+
+      # Caching the Gradle home is the real cure for 429s: without it every run
+      # re-downloads the whole Android plugin tree from Maven Central, and the
+      # shared runner IPs get rate limited.
+      - name: Cache Gradle and dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('extracted_project/**/*.gradle*') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
 
       - name: Install CMake and NDK
         run: |
@@ -64,7 +79,12 @@ jobs:
         run: |
           cd "$GRADLE_ROOT"
           chmod +x gradlew
-          ./gradlew --no-daemon :app:assembleDebug
+          # A 429 from Maven Central is transient; retry once with the cache warm.
+          ./gradlew --no-daemon :app:assembleDebug || (
+            echo "first attempt failed, retrying in 30s"
+            sleep 30
+            ./gradlew --no-daemon :app:assembleDebug
+          )
 
       # Proves the APK really carries the native TLS path.
       - name: Confirm OpenSSL is inside the APK
