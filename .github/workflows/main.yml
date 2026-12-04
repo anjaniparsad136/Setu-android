@@ -60,19 +60,41 @@ jobs:
             "ndk;27.0.12077973"
 
       # --- OpenSSL: the step that must not be skipped -------------------------
-      - name: Build OpenSSL for Android
+      # Cache the whole cross-compiled stack: rebuilding it every run would add
+      # ~30 minutes and hit Maven/GitHub rate limits.
+      - name: Cache upstream stack
+        id: cache-deps
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.GRADLE_ROOT }}/app/src/main/cpp/third_party/arm64-v8a
+          key: upstream-v2-arm64-${{ hashFiles('extracted_project/**/build_deps.sh') }}
+
+      - name: Build OpenSSL + upstream libimobiledevice for Android
+        if: steps.cache-deps.outputs.cache-hit != 'true'
         run: |
-          export ANDROID_NDK="$ANDROID_HOME/ndk/27.0.12077973"
-          SCRIPT="$(find "$GRADLE_ROOT" -name build_openssl_android.sh | head -n 1)"
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.0.12077973"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq autoconf automake libtool pkg-config
+          SCRIPT="$(find "$GRADLE_ROOT" -name build_deps.sh | head -n 1)"
           echo "running $SCRIPT"
-          bash "$SCRIPT"
-          echo "--- resulting libraries ---"
-          find "$GRADLE_ROOT" -name "libssl.a" -o -name "libcrypto.a" | tee /tmp/ossl.txt
-          test -s /tmp/ossl.txt || (echo "ERROR: OpenSSL produced no libraries" && exit 1)
+          bash "$SCRIPT" arm64-v8a
 
       - name: Verify headers and libraries are in place
         run: |
-          ls -la "$GRADLE_ROOT/app/src/main/cpp/third_party/arm64-v8a/lib/" || exit 1
+          LIBDIR="$GRADLE_ROOT/app/src/main/cpp/third_party/arm64-v8a/lib"
+          echo "--- looking in $LIBDIR"
+          ls -la "$LIBDIR" || true
+          # Name the exact missing archive instead of letting CMake fail with a
+          # stack trace that never shows the real message in the log view.
+          MISSING=""
+          for f in libssl.a libcrypto.a libimobiledevice.a libusbmuxd.a libplist.a; do
+            ls "$LIBDIR"/${f%.a}*.a >/dev/null 2>&1 || MISSING="$MISSING $f"
+          done
+          if [ -n "$MISSING" ]; then
+            echo "ERROR: missing static archives:$MISSING"
+            echo "build_deps.sh did not produce them; see its output above."
+            exit 1
+          fi
           ls -d "$GRADLE_ROOT/app/src/main/cpp/third_party/arm64-v8a/include/openssl" || exit 1
 
       - name: Build Debug APK
