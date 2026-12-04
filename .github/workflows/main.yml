@@ -87,7 +87,7 @@ jobs:
           # Name the exact missing archive instead of letting CMake fail with a
           # stack trace that never shows the real message in the log view.
           MISSING=""
-          for f in libssl.a libcrypto.a libimobiledevice.a libusbmuxd.a libplist.a; do
+          for f in libssl.a libcrypto.a libimobiledevice.a libusbmuxd.a libplist.a libtatsu.a; do
             ls "$LIBDIR"/${f%.a}*.a >/dev/null 2>&1 || MISSING="$MISSING $f"
           done
           if [ -n "$MISSING" ]; then
