@@ -78,6 +78,12 @@ jobs:
           SCRIPT="$(find "$GRADLE_ROOT" -name build_deps.sh | head -n 1)"
           echo "running $SCRIPT"
           bash "$SCRIPT" arm64-v8a
+          # idevicerestore is optional: it needs libusb and adds minutes to the
+          # build. A failure here must not stop the APK, so it is warned not fatal.
+          RESTORE_SCRIPT="$(find "$GRADLE_ROOT" -name build_idevicerestore.sh | head -n 1)"
+          if [ -n "$RESTORE_SCRIPT" ]; then
+            bash "$RESTORE_SCRIPT" arm64-v8a || echo "WARN: idevicerestore build skipped"
+          fi
 
       - name: Verify headers and libraries are in place
         run: |
