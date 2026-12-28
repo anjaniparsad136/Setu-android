@@ -30,6 +30,32 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # Either the project is already at the repo root, or it is a single
+      # source zip in the repo root (Setu-v3.9-source.zip). Unpack the zip
+      # when gradlew is not at the root yet, then check the layout.
+      - name: Unpack source zip if the project is not at the repo root
+        run: |
+          if [ ! -f gradlew ]; then
+            ZIP=$(ls *.zip 2>/dev/null | head -n 1)
+            if [ -z "$ZIP" ]; then
+              echo "ERROR: no gradlew at the repo root and no source zip to unpack"
+              exit 1
+            fi
+            echo "unzipping $ZIP into the repo root"
+            unzip -q -o "$ZIP" -d .
+            # a zip that wrapped everything in one folder is flattened
+            if [ ! -f gradlew ]; then
+              ROOT="$(dirname "$(find . -maxdepth 3 -name gradlew | head -n 1)")"
+              [ -n "$ROOT" ] && [ "$ROOT" != "." ] && cp -a "$ROOT"/. . && rm -rf "$ROOT"
+            fi
+          fi
+          test -f gradlew || { echo "ERROR: gradlew not found after unpacking"; exit 1; }
+          test -f scripts/build_deps.sh || { echo "ERROR: scripts/build_deps.sh not found"; exit 1; }
+          test -f app/build.gradle.kts || { echo "ERROR: app/build.gradle.kts not found"; exit 1; }
+          chmod +x gradlew
+          echo "gradle root: $PWD"
+          ls
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
@@ -63,7 +89,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: app/src/main/cpp/third_party/arm64-v8a
-          key: upstream-v3-arm64-${{ hashFiles('scripts/build_deps.sh') }}
+          key: upstream-v3-arm64
 
       - name: Build OpenSSL + upstream libimobiledevice for Android
         if: steps.cache-deps.outputs.cache-hit != 'true'
