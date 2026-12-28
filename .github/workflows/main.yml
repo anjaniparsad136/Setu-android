@@ -1,13 +1,20 @@
-name: Build APK from Zip
+name: Build Setu APK
 
-# Put Setu_source.zip in the repository root and push to main.
-# This unzips it, builds OpenSSL for Android, then builds the debug APK.
+# The source lives in this repository (no zip to unpack any more).
+# Push to main or run this workflow by hand.
 #
-# Two things this guards against, both of which cost real builds before:
-#  * OpenSSL missing -> the native TLS path compiles to a stub and lockdownd
-#    never answers a session. The build now fails instead of shipping that.
-#  * Maven Central 429 -> Gradle does not retry by default, so one rate-limit
-#    response fails the whole run. Dependencies are cached and the build retries.
+# What it builds:
+#   * debug APK   - always. Signed with the runner's debug key. Guard.gate()
+#                   returns early in a debug build (BuildConfig.DEBUG), so this
+#                   APK installs and runs for testing the device connection.
+#   * release APK - only when the four signing secrets below exist. Hardened
+#                   (R8, no symbols, Guard fully on). Needs the owner keystore
+#                   whose certificate SHA-256 is ff3d0998...64d8b.
+#
+#   SETU_KEYSTORE_BASE64   base64 of the .jks  (base64 -w0 your.jks)
+#   SETU_STORE_PASSWORD    keystore password
+#   SETU_KEY_ALIAS         key alias
+#   SETU_KEY_PASSWORD      key password
 
 on:
   push:
@@ -17,19 +24,11 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Unzip source code
-        run: |
-          rm -rf extracted_project
-          unzip -q Setu_source.zip -d extracted_project
-          GRADLE_ROOT="$(dirname "$(find extracted_project -name gradlew | head -n 1)")"
-          echo "GRADLE_ROOT=$GRADLE_ROOT" >> "$GITHUB_ENV"
-          echo "gradle root: $GRADLE_ROOT"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -37,20 +36,17 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      # Caching the Gradle home is the real cure for 429s: without it every run
-      # re-downloads the whole Android plugin tree from Maven Central, and the
-      # shared runner IPs get rate limited.
       - name: Cache Gradle and dependencies
         uses: actions/cache@v4
         with:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-${{ runner.os }}-${{ hashFiles('extracted_project/**/*.gradle*') }}
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', 'gradle/wrapper/gradle-wrapper.properties') }}
           restore-keys: |
             gradle-${{ runner.os }}-
 
-      - name: Install CMake and NDK
+      - name: Install SDK packages (platform 35, build-tools, CMake, NDK 27)
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
@@ -59,74 +55,105 @@ jobs:
             "cmake;3.31.6" \
             "ndk;27.0.12077973"
 
-      # --- OpenSSL: the step that must not be skipped -------------------------
-      # Cache the whole cross-compiled stack: rebuilding it every run would add
-      # ~30 minutes and hit Maven/GitHub rate limits.
+      # OpenSSL + libimobiledevice + libusbmuxd + libplist + libtatsu + libcurl.
+      # ~30 minutes cold, so the result is cached. Without it the native TLS
+      # path compiles to a stub and lockdownd never answers a session.
       - name: Cache upstream stack
         id: cache-deps
         uses: actions/cache@v4
         with:
-          path: ${{ env.GRADLE_ROOT }}/app/src/main/cpp/third_party/arm64-v8a
-          key: upstream-v2-arm64-${{ hashFiles('extracted_project/**/build_deps.sh') }}
+          path: app/src/main/cpp/third_party/arm64-v8a
+          key: upstream-v3-arm64-${{ hashFiles('scripts/build_deps.sh') }}
 
       - name: Build OpenSSL + upstream libimobiledevice for Android
         if: steps.cache-deps.outputs.cache-hit != 'true'
         run: |
+          # The arm64 static archives are committed under
+          # app/src/main/cpp/third_party, so this ~30 minute build is only
+          # needed when they are missing (or for another ABI).
+          L=app/src/main/cpp/third_party/arm64-v8a/lib
+          if [ -f "$L/libssl.a" ] && [ -f "$L/libcrypto.a" ] && [ -f "$L/libimobiledevice-1.0.a" ] \
+             && [ -f "$L/libplist-2.0.a" ] && [ -f "$L/libusbmuxd-2.0.a" ] && [ -f "$L/libcurl.a" ]; then
+            echo "static archives already present - skipping the upstream build"
+            exit 0
+          fi
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.0.12077973"
           sudo apt-get update -qq
           sudo apt-get install -y -qq autoconf automake libtool pkg-config
-          SCRIPT="$(find "$GRADLE_ROOT" -name build_deps.sh | head -n 1)"
-          echo "running $SCRIPT"
-          bash "$SCRIPT" arm64-v8a
-          # idevicerestore is optional: it needs libusb and adds minutes to the
-          # build. A failure here must not stop the APK, so it is warned not fatal.
-          RESTORE_SCRIPT="$(find "$GRADLE_ROOT" -name build_idevicerestore.sh | head -n 1)"
-          if [ -n "$RESTORE_SCRIPT" ]; then
-            bash "$RESTORE_SCRIPT" arm64-v8a || echo "WARN: idevicerestore build skipped"
-          fi
+          bash scripts/build_deps.sh arm64-v8a
+          # idevicerestore is optional: a failure here must not stop the APK.
+          bash scripts/build_idevicerestore.sh arm64-v8a || echo "WARN: idevicerestore build skipped"
 
       - name: Verify headers and libraries are in place
         run: |
-          LIBDIR="$GRADLE_ROOT/app/src/main/cpp/third_party/arm64-v8a/lib"
-          echo "--- looking in $LIBDIR"
+          LIBDIR="app/src/main/cpp/third_party/arm64-v8a/lib"
           ls -la "$LIBDIR" || true
-          # Name the exact missing archive instead of letting CMake fail with a
-          # stack trace that never shows the real message in the log view.
           MISSING=""
           for f in libssl.a libcrypto.a libimobiledevice.a libusbmuxd.a libplist.a libtatsu.a libcurl.a; do
             ls "$LIBDIR"/${f%.a}*.a >/dev/null 2>&1 || MISSING="$MISSING $f"
           done
           if [ -n "$MISSING" ]; then
             echo "ERROR: missing static archives:$MISSING"
-            echo "build_deps.sh did not produce them; see its output above."
             exit 1
           fi
-          ls -d "$GRADLE_ROOT/app/src/main/cpp/third_party/arm64-v8a/include/openssl" || exit 1
+          ls -d app/src/main/cpp/third_party/arm64-v8a/include/openssl
+
+      - name: Unit tests
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon :crypto:testDebugUnitTest :core:testDebugUnitTest :data:testDebugUnitTest
 
       - name: Build Debug APK
         run: |
-          cd "$GRADLE_ROOT"
-          chmod +x gradlew
-          # A 429 from Maven Central is transient; retry once with the cache warm.
           ./gradlew --no-daemon :app:assembleDebug || (
             echo "first attempt failed, retrying in 30s"
             sleep 30
             ./gradlew --no-daemon :app:assembleDebug
           )
 
-      # Proves the APK really carries the native TLS path.
-      - name: Confirm OpenSSL is inside the APK
+      - name: Build signed Release APK (only when signing secrets exist)
+        id: release
+        env:
+          KS_B64: ${{ secrets.SETU_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.SETU_STORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.SETU_KEY_ALIAS }}
+          KS_KEY_PASS: ${{ secrets.SETU_KEY_PASSWORD }}
         run: |
-          APK=$(find "$GRADLE_ROOT" -path "*/outputs/apk/debug/*.apk" | head -n 1)
-          echo "apk: $APK"
+          if [ -z "$KS_B64" ] || [ -z "$KS_PASS" ] || [ -z "$KS_ALIAS" ] || [ -z "$KS_KEY_PASS" ]; then
+            echo "No signing secrets - skipping the release APK, the debug APK is the artifact."
+            echo "built=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/setu.jks"
+          ./gradlew --no-daemon :app:assembleRelease \
+            -PsetuStoreFile="$RUNNER_TEMP/setu.jks" \
+            -PsetuStorePassword="$KS_PASS" \
+            -PsetuKeyAlias="$KS_ALIAS" \
+            -PsetuKeyPassword="$KS_KEY_PASS"
+          echo "built=true" >> "$GITHUB_OUTPUT"
+
+      - name: Confirm the APKs carry the native TLS path
+        run: |
+          APK=$(find app/build/outputs/apk/debug -name '*.apk' | head -n 1)
+          echo "debug apk: $APK"
           unzip -l "$APK" | grep -q "lib/arm64-v8a/libsetu.so" || (echo "ERROR: libsetu.so missing" && exit 1)
           SIZE=$(unzip -l "$APK" | grep "lib/arm64-v8a/libsetu.so" | awk '{print $1}')
           echo "libsetu.so size: $SIZE"
-          # With OpenSSL linked statically this is several MB; the stub is tiny.
           test "$SIZE" -gt 2000000 || (echo "ERROR: libsetu.so too small - OpenSSL is not linked" && exit 1)
+          for a in $(find app/build/outputs/apk -name '*.apk'); do
+            echo "== $a"
+            "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$a" | head -4
+          done
 
-      - name: Upload APK artifact
+      - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: app-debug
-          path: "**/build/outputs/apk/debug/*.apk"
+          name: setu-debug-apk
+          path: "app/build/outputs/apk/debug/*.apk"
+
+      - name: Upload release APK
+        if: steps.release.outputs.built == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: setu-release-apk
+          path: "app/build/outputs/apk/release/*.apk"
